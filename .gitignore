@@ -1,0 +1,12 @@
+# Node / Angular
+node_modules/
+dist/
+.angular/
+
+# Python
+__pycache__/
+*.pyc
+.aws-sam/
+
+# SAM
+samconfig.toml

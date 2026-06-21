@@ -1,0 +1,24 @@
+/* Design tokens — a restrained "data console" identity.
+   Deep slate ground, warm amber accent (a nod to the AWS world without
+   copying its mark), monospace for data, Space Grotesk for structure. */
+:root {
+  --bg: #14161c;
+  --panel: #1b1e26;
+  --line: #2b2f3a;
+  --ink: #e7e9ee;
+  --mute: #8b909e;
+  --accent: #f4a534;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  padding: 0;
+  background: var(--bg);
+}
+
+/* Respect users who prefer less motion */
+@media (prefers-reduced-motion: reduce) {
+  * { transition: none !important; animation: none !important; }
+}

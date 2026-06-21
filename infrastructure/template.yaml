@@ -1,0 +1,325 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  AWS Stack Explorer - a learning scaffold wiring S3, Lambda, API Gateway,
+  Athena, Glue, and Batch together. Deploy with the AWS SAM CLI.
+
+# ---------------------------------------------------------------------------
+# Parameters you supply at deploy time. Subnets/SG are only needed for Batch
+# (step 3). For steps 1-2 you can pass dummy values or deploy without Batch.
+# ---------------------------------------------------------------------------
+Parameters:
+  ProjectName:
+    Type: String
+    Default: aws-stack-explorer
+    Description: Prefix used to name resources.
+  BatchSubnetIds:
+    Type: CommaDelimitedList
+    Default: ""
+    Description: Subnet IDs for the Batch Fargate compute environment (step 3 only).
+  BatchSecurityGroupId:
+    Type: String
+    Default: ""
+    Description: Security group ID for Batch tasks (step 3 only).
+
+Conditions:
+  EnableBatch: !Not [!Equals [!Join ["", !Ref BatchSubnetIds], ""]]
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 30
+    MemorySize: 256
+    Architectures: [arm64]   # Graviton: cheaper, free-tier friendly
+
+Resources:
+
+  # =========================================================================
+  # S3 - two buckets: raw landing zone and curated/query-results
+  # =========================================================================
+  RawBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${ProjectName}-raw-${AWS::AccountId}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      CorsConfiguration:                 # lets the Angular app PUT via presigned URL
+        CorsRules:
+          - AllowedMethods: [PUT, GET]
+            AllowedOrigins: ["*"]        # tighten to your domain in production
+            AllowedHeaders: ["*"]
+            MaxAge: 3000
+
+  CuratedBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${ProjectName}-curated-${AWS::AccountId}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  # =========================================================================
+  # Athena - a workgroup that writes results to the curated bucket
+  # =========================================================================
+  AthenaWorkgroup:
+    Type: AWS::Athena::WorkGroup
+    Properties:
+      Name: !Sub "${ProjectName}-wg"
+      State: ENABLED
+      WorkGroupConfiguration:
+        EnforceWorkGroupConfiguration: true
+        PublishCloudWatchMetricsEnabled: true
+        ResultConfiguration:
+          OutputLocation: !Sub "s3://${CuratedBucket}/athena-results/"
+
+  # =========================================================================
+  # Glue - database (catalog) + crawler + ETL job
+  # =========================================================================
+  GlueDatabase:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput:
+        Name: !Sub "${ProjectName}_db"
+        Description: Catalog database shared by Glue, Athena, and (later) Snowflake external tables.
+
+  GlueServiceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-glue-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: glue.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSGlueServiceRole
+      Policies:
+        - PolicyName: bucket-access
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:ListBucket, s3:DeleteObject]
+                Resource:
+                  - !GetAtt RawBucket.Arn
+                  - !Sub "${RawBucket.Arn}/*"
+                  - !GetAtt CuratedBucket.Arn
+                  - !Sub "${CuratedBucket.Arn}/*"
+
+  GlueETLJob:
+    # The ETL script is uploaded separately (see docs/02-glue-etl.md);
+    # this job definition just points at where it will live.
+    Type: AWS::Glue::Job
+    Properties:
+      Name: !Sub "${ProjectName}-etl"
+      Role: !GetAtt GlueServiceRole.Arn
+      GlueVersion: "4.0"
+      Command:
+        Name: glueetl
+        PythonVersion: "3"
+        ScriptLocation: !Sub "s3://${CuratedBucket}/glue-scripts/etl_job.py"
+      DefaultArguments:
+        "--RAW_PATH": !Sub "s3://${RawBucket}/sales/"
+        "--CURATED_PATH": !Sub "s3://${CuratedBucket}/sales_parquet/"
+        "--DATABASE": !Sub "${ProjectName}_db"
+        "--job-language": python
+      NumberOfWorkers: 2
+      WorkerType: G.1X
+
+  GlueCrawler:
+    Type: AWS::Glue::Crawler
+    Properties:
+      Name: !Sub "${ProjectName}-crawler"
+      Role: !GetAtt GlueServiceRole.Arn
+      DatabaseName: !Ref GlueDatabase
+      Targets:
+        S3Targets:
+          - Path: !Sub "s3://${CuratedBucket}/sales_parquet/"
+      SchemaChangePolicy:
+        UpdateBehavior: UPDATE_IN_DATABASE
+        DeleteBehavior: LOG
+
+  # =========================================================================
+  # Lambda - query_athena (runs SQL) and s3_ingest (presigned uploads)
+  # =========================================================================
+  QueryAthenaFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${ProjectName}-query-athena"
+      Handler: app.handler
+      CodeUri: ../backend/lambda/query_athena/
+      Environment:
+        Variables:
+          ATHENA_WORKGROUP: !Ref AthenaWorkgroup
+          ATHENA_DATABASE: !Sub "${ProjectName}_db"
+          BATCH_JOB_QUEUE: !If [EnableBatch, !Ref BatchJobQueue, ""]
+          BATCH_JOB_DEFINITION: !If [EnableBatch, !Ref BatchJobDefinition, ""]
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - athena:StartQueryExecution
+                - athena:GetQueryExecution
+                - athena:GetQueryResults
+                - athena:StopQueryExecution
+              Resource: "*"
+            - Effect: Allow         # Athena needs Glue catalog read
+              Action: [glue:GetTable, glue:GetTables, glue:GetDatabase, glue:GetPartitions]
+              Resource: "*"
+            - Effect: Allow         # Athena reads source data + writes results
+              Action: [s3:GetObject, s3:PutObject, s3:ListBucket, s3:GetBucketLocation]
+              Resource:
+                - !GetAtt CuratedBucket.Arn
+                - !Sub "${CuratedBucket.Arn}/*"
+                - !GetAtt RawBucket.Arn
+                - !Sub "${RawBucket.Arn}/*"
+      Events:
+        Api:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /query
+            Method: POST
+
+  S3IngestFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${ProjectName}-s3-ingest"
+      Handler: app.handler
+      CodeUri: ../backend/lambda/s3_ingest/
+      Environment:
+        Variables:
+          RAW_BUCKET: !Ref RawBucket
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [s3:PutObject]
+              Resource: !Sub "${RawBucket.Arn}/*"
+      Events:
+        Api:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /upload-url
+            Method: POST
+
+  # =========================================================================
+  # API Gateway - HTTP API (cheaper/simpler than REST API) with CORS
+  # =========================================================================
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      CorsConfiguration:
+        AllowOrigins: ["*"]        # set to your Angular origin in production
+        AllowHeaders: ["content-type"]
+        AllowMethods: [GET, POST, OPTIONS]
+
+  # =========================================================================
+  # Batch (Fargate) - only created when subnets are supplied
+  # =========================================================================
+  BatchServiceRole:
+    Type: AWS::IAM::Role
+    Condition: EnableBatch
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: batch.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSBatchServiceRole
+
+  BatchTaskExecutionRole:
+    Type: AWS::IAM::Role
+    Condition: EnableBatch
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs-tasks.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+
+  BatchJobRole:
+    Type: AWS::IAM::Role
+    Condition: EnableBatch
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs-tasks.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: batch-bucket-access
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:ListBucket]
+                Resource:
+                  - !GetAtt RawBucket.Arn
+                  - !Sub "${RawBucket.Arn}/*"
+                  - !GetAtt CuratedBucket.Arn
+                  - !Sub "${CuratedBucket.Arn}/*"
+
+  BatchComputeEnvironment:
+    Type: AWS::Batch::ComputeEnvironment
+    Condition: EnableBatch
+    Properties:
+      Type: MANAGED
+      ServiceRole: !GetAtt BatchServiceRole.Arn
+      ComputeResources:
+        Type: FARGATE
+        MaxvCpus: 4
+        Subnets: !Ref BatchSubnetIds
+        SecurityGroupIds: [!Ref BatchSecurityGroupId]
+
+  BatchJobQueue:
+    Type: AWS::Batch::JobQueue
+    Condition: EnableBatch
+    Properties:
+      Priority: 1
+      ComputeEnvironmentOrder:
+        - Order: 1
+          ComputeEnvironment: !Ref BatchComputeEnvironment
+
+  BatchJobDefinition:
+    Type: AWS::Batch::JobDefinition
+    Condition: EnableBatch
+    Properties:
+      Type: container
+      PlatformCapabilities: [FARGATE]
+      ContainerProperties:
+        Image: PLACEHOLDER_ECR_IMAGE_URI    # replace after pushing the image (docs/03-batch.md)
+        ExecutionRoleArn: !GetAtt BatchTaskExecutionRole.Arn
+        JobRoleArn: !GetAtt BatchJobRole.Arn
+        ResourceRequirements:
+          - { Type: VCPU, Value: "0.25" }
+          - { Type: MEMORY, Value: "512" }
+        NetworkConfiguration:
+          AssignPublicIp: ENABLED
+
+# ---------------------------------------------------------------------------
+# Outputs - copy ApiBaseUrl into the Angular environment file
+# ---------------------------------------------------------------------------
+Outputs:
+  ApiBaseUrl:
+    Description: Base URL of the HTTP API. Put this in frontend/src/environments/environment.ts
+    Value: !Sub "https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com"
+  RawBucketName:
+    Value: !Ref RawBucket
+  CuratedBucketName:
+    Value: !Ref CuratedBucket
+  GlueDatabaseName:
+    Value: !Ref GlueDatabase
